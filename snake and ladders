@@ -1,0 +1,402 @@
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+
+from ipywidgets import Button, Dropdown, VBox, HBox, Label, Output, Text, Checkbox
+from IPython.display import display, clear_output
+from matplotlib import patches
+
+# --------- GAME CONFIG ---------
+BOARD_SIZE = 10
+NUM_SQUARES = BOARD_SIZE * BOARD_SIZE
+
+LADDERS = {
+    3: 38,
+    4: 14,
+    9: 31,
+    21: 42,
+    28: 84,
+    36: 44,
+    51: 67,
+    71: 91,
+    19: 100
+}
+
+SNAKES = {
+    17: 7,
+    54: 34,
+    62: 19,
+    64: 60,
+    87: 24,
+    80: 100,
+    93: 73,
+    95: 75,
+    98: 79
+}
+
+# --------- GLOBAL GAME STATE ---------
+players = []
+human_players = set()
+positions = {}
+current_index = 0
+winner = None
+game_started = False
+
+# --------- WIDGETS: PLAYER SETUP ---------
+num_players_dropdown = Dropdown(
+    options=[(f"{i} player(s)", i) for i in range(1, 10 + 1)],
+    value=2,
+    description="Humans:",
+)
+
+cpu_checkbox = Checkbox(
+    value=True,
+    description="Add CPU opponent"
+)
+
+# Up to 10 name fields
+name_fields = [Text(placeholder=f"Player {i+1} name", description=f"P{i+1}:") for i in range(10)]
+
+start_button = Button(
+    description="Start Game",
+    button_style="success"
+)
+
+roll_button = Button(
+    description="Roll Dice",
+    button_style="info",
+    disabled=True
+)
+
+status_label = Label(value="Choose number of players, enter names, then click 'Start Game'.")
+
+out_board = Output()
+out_log = Output()
+
+
+# --------- HELPER / DRAW FUNCTIONS ---------
+def log(text):
+    """Print text into the log output."""
+    with out_log:
+        print(text)
+
+
+def square_to_coord(n):
+    """Convert square number (1–100) to (row, col) on the board."""
+    n -= 1
+    row = n // BOARD_SIZE
+    col_in_row = n % BOARD_SIZE
+    # zig-zag numbering like a real Snake & Ladder board
+    if row % 2 == 0:
+        col = col_in_row
+    else:
+        col = BOARD_SIZE - 1 - col_in_row
+    return row, col
+
+
+def draw_ladder(ax, start, end):
+    """Draw a ladder as two rails + rungs."""
+    r1, c1 = square_to_coord(start)
+    r2, c2 = square_to_coord(end)
+
+    x1, y1 = c1, r1
+    x2, y2 = c2, r2
+
+    dx = x2 - x1
+    dy = y2 - y1
+    length = np.hypot(dx, dy) + 1e-6
+    # perpendicular vector for ladder rails
+    nx = -dy / length * 0.2
+    ny = dx / length * 0.2
+
+    # rails
+    rail1_x = [x1 + nx, x2 + nx]
+    rail1_y = [y1 + ny, y2 + ny]
+    rail2_x = [x1 - nx, x2 - nx]
+    rail2_y = [y1 - ny, y2 - ny]
+
+    ax.plot(rail1_x, rail1_y, linewidth=3)
+    ax.plot(rail2_x, rail2_y, linewidth=3)
+
+    # rungs
+    for t in np.linspace(0.1, 0.9, 5):
+        rx = x1 + dx * t
+        ry = y1 + dy * t
+        rung_x = [rx - nx, rx + nx]
+        rung_y = [ry - ny, ry + ny]
+        ax.plot(rung_x, rung_y, linewidth=2)
+
+
+def draw_snake(ax, start, end):
+    """Draw a snake as a wiggly line with a head."""
+    r1, c1 = square_to_coord(start)
+    r2, c2 = square_to_coord(end)
+
+    x1, y1 = c1, r1
+    x2, y2 = c2, r2
+
+    dx = x2 - x1
+    dy = y2 - y1
+    length = np.hypot(dx, dy) + 1e-6
+
+    # base straight line
+    t = np.linspace(0, 1, 200)
+    # perpendicular for wiggle
+    nx = -dy / length
+    ny = dx / length
+    wiggle = 0.25 * np.sin(4 * np.pi * t)
+
+    xs = x1 + dx * t + wiggle * nx
+    ys = y1 + dy * t + wiggle * ny
+
+    ax.plot(xs, ys, linewidth=4)
+
+    # snake head (arrow at the end)
+    head = patches.FancyArrow(
+        xs[-2], ys[-2],
+        xs[-1] - xs[-2], ys[-1] - ys[-2],
+        width=0.25,
+        length_includes_head=True
+    )
+    ax.add_patch(head)
+
+
+def draw_board():
+    """Draw the 2D board with blue/white checkered colors, snakes, ladders, and players."""
+    with out_board:
+        clear_output(wait=True)
+
+        # RGB board for color
+        board = np.zeros((BOARD_SIZE, BOARD_SIZE, 3))
+
+        # Blue & white checkered pattern
+        for r in range(BOARD_SIZE):
+            for c in range(BOARD_SIZE):
+                if (r + c) % 2 == 0:
+                    board[r, c] = [0.85, 0.92, 1.0]   # light blue
+                else:
+                    board[r, c] = [1.0, 1.0, 1.0]     # white
+
+        fig, ax = plt.subplots(figsize=(7, 7))
+        ax.imshow(board, origin="lower")
+
+        # Grid
+        for i in range(BOARD_SIZE + 1):
+            ax.axhline(i - 0.5, linewidth=0.6, color="black")
+            ax.axvline(i - 0.5, linewidth=0.6, color="black")
+
+        # Numbers
+        for n in range(1, NUM_SQUARES + 1):
+            r, c = square_to_coord(n)
+            ax.text(
+                c,
+                r,
+                str(n),
+                ha="center",
+                va="center",
+                fontsize=7,
+                color="black"
+            )
+
+        # Ladders
+        for s, e in LADDERS.items():
+            draw_ladder(ax, s, e)
+
+        # Snakes
+        for s, e in SNAKES.items():
+            draw_snake(ax, s, e)
+
+        # Players
+        for player, pos in positions.items():
+            if pos > 0:
+                r, c = square_to_coord(pos)
+                ax.scatter(c, r, s=200)
+                ax.text(
+                    c,
+                    r + 0.25,
+                    player,
+                    ha="center",
+                    va="bottom",
+                    fontsize=10,
+                    fontweight="bold",
+                    color="black"
+                )
+
+        ax.set_xticks([])
+        ax.set_yticks([])
+        plt.title("Snake & Ladder (Blue & White Theme)", fontsize=14)
+        plt.show()
+
+
+def apply_snakes_and_ladders(pos):
+    """Apply snake or ladder if player lands on one."""
+    if pos in LADDERS:
+        return LADDERS[pos], f"🪜 Ladder! {pos} → {LADDERS[pos]}"
+    if pos in SNAKES:
+        return SNAKES[pos], f"🐍 Snake! {pos} → {SNAKES[pos]}"
+    return pos, ""
+
+
+def roll_dice():
+    """Roll a dice."""
+    return random.randint(1, 6)
+
+
+# --------- TURN LOGIC ---------
+def do_turn(player_name, is_cpu=False):
+    """Execute a full turn for the given player."""
+    global positions, winner, current_index
+
+    pos = positions[player_name]
+    log(f"\n➡️ {player_name}'s turn. Current position: {pos}")
+
+    dice = roll_dice()
+    if is_cpu:
+        log(f"{player_name} (CPU) rolled 🎲 {dice}")
+    else:
+        log(f"{player_name} rolled 🎲 {dice}")
+
+    new_pos = pos + dice
+    if new_pos > NUM_SQUARES:
+        log(f"Roll would go beyond {NUM_SQUARES}. {player_name} stays at {pos}.")
+        new_pos = pos
+    else:
+        log(f"{player_name} moves from {pos} to {new_pos}.")
+
+    new_pos, event_msg = apply_snakes_and_ladders(new_pos)
+    if event_msg:
+        log(event_msg)
+
+    positions[player_name] = new_pos
+    log(f"{player_name} is now at {new_pos}.")
+    draw_board()
+
+    # Check win
+    if new_pos == NUM_SQUARES:
+        winner = player_name
+        status_label.value = f"🏁 {player_name} wins! Game over."
+        log(f"\n🏁 GAME OVER! {player_name} WINS! 🏆")
+        roll_button.disabled = True
+        return True  # game over
+
+    # Show all positions
+    log("--- Positions ---")
+    for p in players:
+        log(f"{p}: {positions[p]}")
+    log("-----------------")
+
+    return False  # game continues
+
+
+# --------- EVENT HANDLERS ---------
+def on_start_clicked(b):
+    global players, human_players, positions, current_index, winner, game_started
+
+    out_log.clear_output()
+    out_board.clear_output()
+
+    n = num_players_dropdown.value
+
+    # Build player list from name fields
+    pl = []
+    for i in range(n):
+        name = name_fields[i].value.strip()
+        if not name:
+            name = f"P{i+1}"
+        pl.append(name)
+
+    # Add CPU if checked and we have room (max 10 total)
+    include_cpu = cpu_checkbox.value
+    if include_cpu and len(pl) < 10:
+        pl.append("CPU")
+
+    # Deduplicate names (basic handling: if duplicates, add index)
+    final_players = []
+    seen = {}
+    for p in pl:
+        if p not in seen:
+            seen[p] = 1
+            final_players.append(p)
+        else:
+            seen[p] += 1
+            final_players.append(f"{p}{seen[p]}")
+
+    players[:] = final_players
+    human_players.clear()
+    for p in players:
+        if p != "CPU":
+            human_players.add(p)
+
+    positions.clear()
+    for p in players:
+        positions[p] = 0
+
+    current_index = 0
+    winner = None
+    game_started = True
+
+    status_label.value = f"Game started! First to reach 100 wins. Turn: {players[0]}"
+    roll_button.disabled = False
+
+    log("🎲 SNAKES AND LADDERS STARTED!")
+    log(f"Players: {', '.join(players)}")
+    log(f"Snakes: {SNAKES}")
+    log(f"Ladders: {LADDERS}")
+    log("----------------------------")
+
+    draw_board()
+
+
+def on_roll_clicked(b):
+    global current_index, winner, game_started
+
+    if not game_started or winner is not None:
+        return
+
+    current_player = players[current_index]
+    is_cpu = (current_player == "CPU")
+
+    # 1) Current player's turn
+    game_over = do_turn(current_player, is_cpu=is_cpu)
+    if game_over:
+        return
+
+    # Move to next
+    current_index = (current_index + 1) % len(players)
+
+    # 2) If next player is CPU, let CPU play automatically right now
+    if "CPU" in players and players[current_index] == "CPU" and winner is None:
+        log("\n🤖 CPU's automatic turn...")
+        game_over = do_turn("CPU", is_cpu=True)
+        if game_over:
+            return
+        # After CPU, move back to next player
+        current_index = (current_index + 1) % len(players)
+
+    status_label.value = f"Next turn: {players[current_index]}"
+
+
+start_button.on_click(on_start_clicked)
+roll_button.on_click(on_roll_clicked)
+
+# Layout: show only as many name fields as selected players
+def update_name_fields(*args):
+    n = num_players_dropdown.value
+    # Build a VBox with only first n name fields
+    name_box.children = name_fields[:n]
+
+name_box = VBox(name_fields[:num_players_dropdown.value])
+num_players_dropdown.observe(update_name_fields, 'value')
+
+# --------- DISPLAY UI ---------
+ui = VBox([
+    HBox([num_players_dropdown, cpu_checkbox]),
+    name_box,
+    HBox([start_button, roll_button]),
+    status_label,
+    out_board,
+    out_log
+])
+
+display(ui)
+
